@@ -30,21 +30,23 @@ func main() {
 		log.Fatalf("fitness worker config: %v", err)
 	}
 
-	var logOut io.Writer = os.Stderr
+	var infoOut io.Writer = os.Stdout
+	var errOut io.Writer = os.Stderr
 	if logWriter, lwErr := logging.NewHourlyFileWriter(logging.Config{
 		Dir:            appCfg.Log.Dir,
 		RetentionHours: appCfg.Log.RetentionHours,
 		Prefix:         "fitness-worker",
 	}); lwErr != nil {
-		log.Printf("fitness worker: file logging disabled (%v); using stderr only", lwErr)
 		log.SetOutput(os.Stderr)
+		log.Printf("fitness worker: file logging disabled (%v); using stdout/stderr only", lwErr)
 	} else {
-		logOut = io.MultiWriter(os.Stderr, logWriter)
-		log.SetOutput(logOut)
+		infoOut = io.MultiWriter(os.Stdout, logWriter)
+		errOut = io.MultiWriter(os.Stderr, logWriter)
+		log.SetOutput(errOut)
 	}
 	log.SetFlags(log.LstdFlags)
 
-	logger := slog.New(slog.NewTextHandler(logOut, &slog.HandlerOptions{Level: slog.LevelInfo}))
+	logger := slog.New(logging.NewLevelSplitTextHandler(infoOut, errOut, &slog.HandlerOptions{Level: slog.LevelInfo}))
 	slog.SetDefault(logger)
 	logger.Info("fitness worker starting",
 		slog.String("logDir", appCfg.Log.Dir),
@@ -99,5 +101,5 @@ func main() {
 	if err := fitness.RunLoop(ctx, deps); err != nil && err != context.Canceled {
 		log.Fatalf("fitness worker: %v", err)
 	}
-	log.Println("fitness worker stopped")
+	logger.Info("fitness worker stopped")
 }

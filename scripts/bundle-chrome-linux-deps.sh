@@ -94,6 +94,20 @@ SEED_PACKAGES=(
   librest-0.7-0
   libpcre3
   gsettings-desktop-schemas
+  # Depth-2 deps of libcups2 -> libgnutls30 & libgssapi-krb5-2 (missing on newer Azure Linux hosts)
+  libgnutls30
+  libnettle6
+  libhogweed4
+  libgmp10
+  libidn2-0
+  libunistring2
+  libtasn1-6
+  libp11-kit0
+  libgssapi-krb5-2
+  libkrb5-3
+  libk5crypto3
+  libkrb5support0
+  libcom-err2
 )
 
 # Never bundle — host must supply these (newer copies break with GLIBC_2.29/2.30).

@@ -32,21 +32,23 @@ func main() {
 		log.Fatalf("whatsapp worker config: %v", err)
 	}
 
-	var logOut io.Writer = os.Stderr
+	var infoOut io.Writer = os.Stdout
+	var errOut io.Writer = os.Stderr
 	if logWriter, lwErr := logging.NewHourlyFileWriter(logging.Config{
 		Dir:            appCfg.Log.Dir,
 		RetentionHours: appCfg.Log.RetentionHours,
 		Prefix:         "whatsapp-worker",
 	}); lwErr != nil {
-		log.Printf("whatsapp worker: file logging disabled (%v); using stderr only", lwErr)
 		log.SetOutput(os.Stderr)
+		log.Printf("whatsapp worker: file logging disabled (%v); using stdout/stderr only", lwErr)
 	} else {
-		logOut = io.MultiWriter(os.Stderr, logWriter)
-		log.SetOutput(logOut)
+		infoOut = io.MultiWriter(os.Stdout, logWriter)
+		errOut = io.MultiWriter(os.Stderr, logWriter)
+		log.SetOutput(errOut)
 	}
 	log.SetFlags(log.LstdFlags)
 
-	logger := slog.New(slog.NewTextHandler(logOut, &slog.HandlerOptions{Level: slog.LevelInfo}))
+	logger := slog.New(logging.NewLevelSplitTextHandler(infoOut, errOut, &slog.HandlerOptions{Level: slog.LevelInfo}))
 	slog.SetDefault(logger)
 	logger.Info("whatsapp worker starting",
 		slog.String("logDir", appCfg.Log.Dir),
@@ -125,5 +127,5 @@ func main() {
 	if err := whatsappworker.RunLoop(ctx, deps); err != nil && err != context.Canceled {
 		log.Fatalf("whatsapp worker: %v", err)
 	}
-	log.Println("whatsapp worker stopped")
+	logger.Info("whatsapp worker stopped")
 }
