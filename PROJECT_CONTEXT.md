@@ -119,13 +119,15 @@ B2B-Aggregator/
 │           ├── config/                  # App & worker configuration loaders (.env / Azure App Settings)
 │           ├── domain/                  # Pure Go domain structs (Lead, Client, Employee, etc.)
 │           ├── dto/                     # Request/Response Data Transfer Objects
+│           ├── emailtemplates/          # Embedded HTML email templates (templates/{MedLyfe,MediAdmin,default}/*.html)
 │           ├── fitnesscert/             # Chromium HTML-to-PDF & pdfcpu PDF merge engine
 │           ├── handlers/                # HTTP request handlers
 │           ├── middleware/              # JWT auth, tenant resolution, request logging
-│           ├── persistence/models/      # GORM database models mapping to "MedLyfe".tbl_*
-│           ├── repository/              # SQL Server repository implementations (GORM)
-│           ├── service/                 # Domain business logic & notification queues
+│           ├── persistence/models/      # GORM database models & DB_SCHEMA routing (MediAdmin / MedLyfe / MedLyfeDB)
+│           ├── repository/              # SQL Server repository implementations (GORM & database/sql outbox)
+│           ├── service/                 # Domain business logic & email/WhatsApp queueing
 │           ├── storage/                 # Azure Blob Storage integration (download/upload)
+│           ├── timeutil/                # ISTLocation, ISTTime, and StoredTime (wall-clock IST)
 │           └── worker/
 │               ├── email/               # Email worker batch processor logic
 │               ├── fitness/             # Fitness worker batch processor logic
@@ -150,16 +152,18 @@ B2B-Aggregator/
 
 ## 5. Subsystem Deep-Dive
 
-### 5.1. Database & GORM Architecture (`Azure SQL / MedLyfe`)
+### 5.1. Database & GORM Architecture (`Azure SQL / Multi-Schema`)
 - **Database Engine:** Microsoft SQL Server / Azure SQL.
-- **Default Schema:** `"MedLyfe"` (e.g. `"MedLyfe"."tbl_Leads"`, `"MedLyfe"."tbl_ClientMaster"`).
-- **ORM:** GORM with `gorm.io/driver/sqlserver`.
+- **Schema Resolution (`DB_SCHEMA`):** Configured via `DB_SCHEMA` (default `MediAdmin` for UrMediConnect). MedLyfe deployments use `DB_SCHEMA=MedLyfe` or `DB_SCHEMA=MedLyfeDB` — both are matched case-insensitively by `persistencemodels.IsMedLyfeSchema()` in [schema.go](file:///mnt/d/Code/MMK_Projects/B2B-Diagnostic-Aggregator/GitHub/B2B-Aggregator/B2B-Aggregator-APIs/src/internal/persistence/models/schema.go).
+- **MedLyfe-Only Schema Extensions:** `tbl_StoreMaster`, `tbl_EmploymentTypeMaster`, `tbl_Leads.StoreMasterID`, `tbl_Leads.EmploymentTypeID`, `tbl_Leads.RequestedAppointmentAt`, and `tbl_LabMaster.MapLocationURL`.
+- **ORM & SQL Access:** GORM with `gorm.io/driver/sqlserver`, plus `database/sql` (`go-mssqldb`) for outbox repositories (`EmailOutboxRepository`, `WhatsAppRepository`).
 - **Key Tables:**
-  - `tbl_Leads`: Stores patient lead details, `IsFit`, `IsFitCertifiedGenerated`, `LeadStatusID`, `ReportURL`.
+  - `tbl_Leads`: Stores patient lead details (`Emailid`, `AppointmentAt`, `RequestedAppointmentAt`, `LabID`, `PackageID`, `IsFit`, `IsFitCertifiedGenerated`, `LeadStatusID`, `ReportURL`).
   - `tbl_ClientMaster`: Corporate clients (`ClientID`, `ClientTypeID`, `ClientName`). `ClientTypeID` determines which certificate template is used.
-  - `tbl_EmailOutbox`: Queue for transactional email dispatch.
-  - `tbl_WhatsAppNotificationLog` & `tbl_WhatsAppTemplates`: WhatsApp tracking and templates.
-  - `tbl_LeadHistory`: Audit trail for lead lifecycle actions.
+  - `tbl_LabMaster`: Diagnostic labs (`LabID`, `ContactPerson1EmailID` primary email, `ContactPerson1EmailID1` secondary email, `MapLocationURL` Google Maps link on MedLyfe).
+  - `tbl_Emails`: Transactional email outbox queue polled by `email-worker` (`Subject varchar(150)`, `FromAddress varchar(35)`, `ToAddress varchar(100)`, `CCAddress varchar(100)`, `BCCAddress varchar(100)`, `BodyContent`, `EmailType varchar(20)`, `IsSent`, `SentOn`).
+  - `tbl_WhatsApp` & `tbl_WhatsAppTemplates`: WhatsApp outbox queue and templates.
+  - `tbl_LeadsHistory`: Audit trail for lead lifecycle actions.
 
 ### 5.2. Background Worker Execution Model (`Azure Linux WebJobs`)
 The workers are deployed as **triggered or continuous WebJobs** on Azure App Service (Linux).
@@ -168,6 +172,30 @@ The workers are deployed as **triggered or continuous WebJobs** on Azure App Ser
 - Operating modes:
   - `FITNESS_CERT_WORKER_RUN_ONCE=true`: Executes one batch and exits (suitable for cron / triggered WebJob).
   - `FITNESS_CERT_WORKER_RUN_ONCE=false`: Runs `RunLoop` with sleep intervals (`FITNESS_CERT_POLL_INTERVAL_SECONDS`).
+
+### 5.3. Transactional Email Templates & Outbox Pipeline (`tbl_Emails`)
+- **Template Engine:** Embedded Go `html/template` files under `B2B-Aggregator-APIs/src/internal/emailtemplates/templates/{schema}/{event}.html` (with `default/` fallback), rendered via [render.go](file:///mnt/d/Code/MMK_Projects/B2B-Diagnostic-Aggregator/GitHub/B2B-Aggregator/B2B-Aggregator-APIs/src/internal/emailtemplates/render.go).
+  - `matchSchemaDir` aliases `MedLyfeDB` → `MedLyfe` (case-insensitive) so `templates/MedLyfe/*.html` resolves cleanly for both `DB_SCHEMA=MedLyfe` and `DB_SCHEMA=MedLyfeDB`.
+- **Outbox Enqueueing:** Services call `EmailOutboxRepository.Enqueue` ([email_outbox_repository.go](file:///mnt/d/Code/MMK_Projects/B2B-Diagnostic-Aggregator/GitHub/B2B-Aggregator/B2B-Aggregator-APIs/src/internal/repository/email_outbox_repository.go)) synchronously after DB commit; queueing failures are logged via `slog` and never fail the HTTP API response.
+  - **Column Limits:** `EmailType` is clipped to 20 runes (`emailTypeMax = 20`); `Subject` to 150 runes.
+  - **Current BCC Behavior:** `EmailOutboxRepository.Enqueue` currently hardcodes `BCCAddress` to `"marimuthhu@gmail.com"` (ignoring `QueuedEmail.BCC`); `CCAddress` uses `EMAIL_CC_ADDRESS` (plus secondary contact on Client/Lab created emails).
+- **Existing Transactional Email Events:**
+
+  | Event / Template | `EmailType` (≤20 chars) | Schema Scope | Recipient (`ToAddress`) | Trigger |
+  |---|---|---|---|---|
+  | `client_created.html` | `ClientCreated` | All (`MediAdmin`, `MedLyfe`/`MedLyfeDB`, `default`) | `tbl_ClientMaster.ContactPerson1EmailID` | Client created |
+  | `lab_created.html` | `LabCreated` | All | `tbl_LabMaster.ContactPerson1EmailID` | Lab created |
+  | `employee_created.html` | `EmployeeCreated` | All | `tbl_EmployeeMaster.CompanyEmailID` | Employee created |
+  | `store_created.html` | `StoreCreated` | `MedLyfe` / `MedLyfeDB` only | `tbl_StoreMaster.EmailID` | Store created |
+  | `forgot_password.html` | `ForgotPassword` | `MediAdmin`, `MedLyfe` / `MedLyfeDB` | User email by `UserType` | Password reset requested |
+  | `appointment_scheduled.html` (Template 1 — Patient) | `AppointmentScheduled` | `MedLyfe` / `MedLyfeDB` only | Candidate `tbl_Leads.Emailid` | `AppointmentAt` newly set or changed (rescheduled) in `UpdateLead`, `BulkUpdateLeadStatus`, or `CreateLead` (even if `LabID` is nil). Subject: `Appointment Confirmation – <Package Name> \| <DD-MM-YYYY>`. |
+  | `lab_appointment_scheduled.html` (Template 2 — Lab Same-Day) | `LabAppointmentToday` | `MedLyfe` / `MedLyfeDB` only | Assigned lab primary email `tbl_LabMaster.ContactPerson1EmailID` | `AppointmentAt` is **today in IST (`Asia/Kolkata`)** and `LabID` is assigned, triggered when `AppointmentAt` or `LabID` changes in `UpdateLead`, `BulkUpdateLeadStatus`, or `CreateLead`. Future dates are skipped (separate future-date email planned). Includes `Google Link` from `tbl_LabMaster.MapLocationURL`. Subject: `Appointment Scheduled for Sample Collection – <Candidate Name>`. |
+
+- **MedLyfe Appointment Email Implementation Details ([appointment_scheduled_email.go](file:///mnt/d/Code/MMK_Projects/B2B-Diagnostic-Aggregator/GitHub/B2B-Aggregator/B2B-Aggregator-APIs/src/internal/service/appointment_scheduled_email.go)):**
+  - **IST Wall-Clock Handling (`timeutil.StoredTime`):** `tbl_Leads.AppointmentAt` stores IST wall-clock time (often carrying `time.UTC` location from SQL Server `datetime` or frontend `Z` timestamps). `isAppointmentTodayIST` compares `now.In(timeutil.ISTLocation()).Date()` against `appt.Date()` directly when `appt.Location() == time.UTC` (preventing evening IST appointments from rolling over +5:30 to the next day) and `appt.In(ISTLocation()).Date()` for non-UTC offsets. Date/time display uses `Format("02-01-2006")` and `Format("03:04 PM")`, matching WhatsApp templates.
+  - **Package & Test Resolution:** Always re-queries `packageRepo.FindByID` and `packageRepo.FindActiveTestNamesByPackageIDs` using the merged `lead.PackageID` so simultaneous package + appointment updates include the updated package name and active test list.
+  - **Validation & Security:** Recipient emails are validated via `net/mail.ParseAddress` (rejecting empty/`NA`/`-` placeholders and CR/LF injection so `email-worker` isn't stuck retrying bad ACS requests); `MapLocationURL` is validated to `http`/`https` only via `sanitizeHTTPURL`; all dynamic fields are HTML-escaped by `html/template`.
+  - **MedLyfe Support Contact in Appointment Templates:** Phone `9082040325` and Email `Operation.team@medlyfehealth.com` (embedded directly in `templates/MedLyfe/*appointment_scheduled.html` alongside the MedLyfe logo and footer).
 
 ---
 
@@ -302,4 +330,7 @@ When modifying this repository, follow these rules strictly:
 5. **Audit Trail Requirements:**
    - Any worker mutating `tbl_Leads` or other entities must provide an audit `ActorUserID` (loaded from environment, e.g. `FITNESS_CERT_WORKER_USER_ID`) and append a corresponding row to `tbl_LeadHistory`.
 6. **Always Verify Unit Tests:**
-   - Always run `go test ./...` in `B2B-Aggregator-APIs/src` after modifying Go code to ensure all packages compile and pass tests.
+   - Always run `go test ./...` in `B2B-Aggregator-APIs/src` after modifying Go code to ensure all packages compile and pass tests. (In read-only sandboxes where `pdfcpu` cannot write to `~/.config/pdfcpu`, run `XDG_CONFIG_HOME=/tmp go test ./...`.)
+7. **MedLyfe Schema Gating & Email Conventions:**
+   - Always gate MedLyfe-only features/emails with `persistencemodels.IsMedLyfeSchema()` (supports both `MedLyfe` and `MedLyfeDB`).
+   - Keep `tbl_Emails.EmailType` constants at most 20 characters (`emailTypeMax = 20`), validate recipient email addresses before enqueueing to avoid infinite ACS retries on placeholder values (`NA`, `-`), and use `isAppointmentTodayIST` / `StoredTime` wall-clock semantics when evaluating `AppointmentAt` in IST.
