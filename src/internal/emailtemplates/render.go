@@ -21,13 +21,14 @@ import (
 var files embed.FS
 
 const (
-	EventClientCreated   = "client_created"
-	EventLabCreated      = "lab_created"
-	EventEmployeeCreated = "employee_created"
-	EventStoreCreated    = "store_created"
-	EventForgotPassword  = "forgot_password"
-	defaultTemplateDir   = "default"
-	templatesRoot        = "templates"
+	EventClientCreated        = "client_created"
+	EventLabCreated           = "lab_created"
+	EventEmployeeCreated      = "employee_created"
+	EventStoreCreated         = "store_created"
+	EventForgotPassword       = "forgot_password"
+	EventAppointmentScheduled = "appointment_scheduled"
+	defaultTemplateDir        = "default"
+	templatesRoot             = "templates"
 )
 
 // ClientCreatedData is passed to {schema}/client_created.html.
@@ -116,6 +117,24 @@ func RenderForgotPassword(schema string, data ForgotPasswordData) (string, error
 	return RenderEvent(schema, EventForgotPassword, data)
 }
 
+// AppointmentScheduledData is passed to {schema}/appointment_scheduled.html.
+type AppointmentScheduledData struct {
+	CandidateName   string
+	AppointmentDate string
+	AppointmentTime string
+	PackageName     string
+	Tests           []string
+	SupportPhone    string
+	SupportEmail    string
+	LogoURL         string
+	Year            int
+}
+
+// RenderAppointmentScheduled executes the appointment-scheduled template for the given SQL schema (DB_SCHEMA).
+func RenderAppointmentScheduled(schema string, data AppointmentScheduledData) (string, error) {
+	return RenderEvent(schema, EventAppointmentScheduled, data)
+}
+
 // RenderEvent executes templates/{schema}/{event}.html, then templates/default/{event}.html.
 func RenderEvent(schema, event string, data any) (string, error) {
 	path, err := ResolveTemplatePath(schema, event)
@@ -154,6 +173,9 @@ func matchSchemaDir(schema string) string {
 	schema = strings.TrimSpace(schema)
 	if schema == "" {
 		return ""
+	}
+	if strings.EqualFold(schema, "MedLyfeDB") {
+		schema = "MedLyfe"
 	}
 	entries, err := fs.ReadDir(files, templatesRoot)
 	if err != nil {

@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"b2b-diagnostic-aggregator/apis/internal/apperrors"
+	"b2b-diagnostic-aggregator/apis/internal/config"
 	"b2b-diagnostic-aggregator/apis/internal/domain"
 	"b2b-diagnostic-aggregator/apis/internal/dto"
 	persistencemodels "b2b-diagnostic-aggregator/apis/internal/persistence/models"
@@ -46,19 +47,37 @@ type LeadService interface {
 }
 
 type leadService struct {
-	repo        repository.LeadRepository
-	uow         repository.LeadUnitOfWork
-	clientRepo  repository.ClientRepository
-	packageRepo repository.PackageRepository
-	labRepo     repository.LabRepository
-	storeRepo   repository.StoreRepository
-	blobs       BlobService
-	whatsappRepo *repository.WhatsAppRepository
+	repo                 repository.LeadRepository
+	uow                  repository.LeadUnitOfWork
+	clientRepo           repository.ClientRepository
+	packageRepo          repository.PackageRepository
+	labRepo              repository.LabRepository
+	storeRepo            repository.StoreRepository
+	blobs                BlobService
+	whatsappRepo         *repository.WhatsAppRepository
 	whatsappTemplateRepo *repository.WhatsAppTemplateRepository
+	emails               emailEnqueuer
+	emailCfg             config.OutboundEmailConfig
 }
 
-func NewLeadService(repo repository.LeadRepository, uow repository.LeadUnitOfWork, clientRepo repository.ClientRepository, packageRepo repository.PackageRepository, labRepo repository.LabRepository, storeRepo repository.StoreRepository, blobs BlobService, whatsappRepo *repository.WhatsAppRepository, whatsappTemplateRepo *repository.WhatsAppTemplateRepository) LeadService {
-	return &leadService{repo: repo, uow: uow, clientRepo: clientRepo, packageRepo: packageRepo, labRepo: labRepo, storeRepo: storeRepo, blobs: blobs, whatsappRepo: whatsappRepo, whatsappTemplateRepo: whatsappTemplateRepo}
+func NewLeadService(repo repository.LeadRepository, uow repository.LeadUnitOfWork, clientRepo repository.ClientRepository, packageRepo repository.PackageRepository, labRepo repository.LabRepository, storeRepo repository.StoreRepository, blobs BlobService, whatsappRepo *repository.WhatsAppRepository, whatsappTemplateRepo *repository.WhatsAppTemplateRepository, emails *repository.EmailOutboxRepository, emailCfg config.OutboundEmailConfig) LeadService {
+	var emailSink emailEnqueuer
+	if emails != nil {
+		emailSink = emails
+	}
+	return &leadService{
+		repo:                 repo,
+		uow:                  uow,
+		clientRepo:           clientRepo,
+		packageRepo:          packageRepo,
+		labRepo:              labRepo,
+		storeRepo:            storeRepo,
+		blobs:                blobs,
+		whatsappRepo:         whatsappRepo,
+		whatsappTemplateRepo: whatsappTemplateRepo,
+		emails:               emailSink,
+		emailCfg:             emailCfg,
+	}
 }
 
 func (s *leadService) ListLeads(filter repository.LeadListFilter) ([]domain.Lead, int64, error) {
@@ -173,7 +192,7 @@ func (s *leadService) CreateLead(l *domain.Lead, createdBy int64) error {
 		return apperrors.NewBadRequest("Lab is not assigned, so it may not be able to update..!", nil)
 	}
 
-	return s.uow.WithinTransaction(func(leadRepo repository.LeadRepository, historyRepo repository.LeadHistoryRepository) error {
+	err = s.uow.WithinTransaction(func(leadRepo repository.LeadRepository, historyRepo repository.LeadHistoryRepository) error {
 		if err := leadRepo.Create(l); err != nil {
 			return err
 		}
@@ -195,6 +214,13 @@ func (s *leadService) CreateLead(l *domain.Lead, createdBy int64) error {
 
 		return nil
 	})
+	if err != nil {
+		return err
+	}
+	if l.AppointmentAt != nil && !l.AppointmentAt.IsZero() {
+		s.queueAppointmentScheduledEmail(context.Background(), l)
+	}
+	return nil
 }
 
 func (s *leadService) UpdateLead(id int64, update *dto.LeadUpdateRequest, lastUpdatedBy int64) (*domain.Lead, error) {
@@ -358,21 +384,25 @@ func (s *leadService) UpdateLead(id int64, update *dto.LeadUpdateRequest, lastUp
 		return nil, err
 	}
 	
-	// WhatsApp Notification Logic
-	if update.AppointmentAt != nil && l.LabID != nil {
-		ctx := context.Background()
-		var eventType string
-		if existing.AppointmentAt == nil {
-			eventType = "lab_appointment_confirmation"
-		} else if existing.AppointmentAt.Unix() != update.AppointmentAt.Unix() {
-			eventType = "appointment_rescheduled"
-		}
+	appointmentChanged := update.AppointmentAt != nil &&
+		(existing.AppointmentAt == nil || existing.AppointmentAt.Unix() != update.AppointmentAt.Unix())
 
-		if eventType != "" {
-			go s.queueWhatsAppMessage(ctx, &l, eventType, l.LabID)
+	if appointmentChanged {
+		ctx := context.Background()
+		s.queueAppointmentScheduledEmail(ctx, &l)
+
+		// WhatsApp Notification Logic
+		if l.LabID != nil {
+			eventType := "lab_appointment_confirmation"
+			if existing.AppointmentAt != nil {
+				eventType = "appointment_rescheduled"
+			}
+			leadCopy := l
+			labCopy := l.LabID
+			go s.queueWhatsAppMessage(ctx, &leadCopy, eventType, labCopy)
 		}
 	}
-	
+
 	return &l, nil
 }
 
@@ -503,30 +533,31 @@ func (s *leadService) BulkUpdateLeadStatus(leadIDs []int64, statusID int8, lastU
 				}
 			}
 		}
-		if appointmentAt != nil {
+		if appointmentAt != nil && appointmentPersist != nil {
 			for _, l := range existingLeads {
-				currentLabID := l.LabID
-				if labID != nil {
-					currentLabID = labID
-				}
-				if currentLabID == nil {
+				appointmentChanged := l.AppointmentAt == nil || l.AppointmentAt.Unix() != appointmentPersist.Unix()
+				if !appointmentChanged {
 					continue
 				}
-				
-				var eventType string
-				if l.AppointmentAt == nil {
-					eventType = "lab_appointment_confirmation"
-				} else if l.AppointmentAt.Unix() != appointmentPersist.Unix() {
-					eventType = "appointment_rescheduled"
+
+				updatedLead := l
+				ap := timeutil.StoredFromTime(*appointmentPersist)
+				updatedLead.AppointmentAt = &ap
+				updatedLead.LastUpdatedBy = lastUpdatedBy
+				if labID != nil {
+					updatedLead.LabID = labID
 				}
-				
-				if eventType != "" {
-					updatedLead := l
-					ap := timeutil.StoredFromTime(*appointmentPersist)
-					updatedLead.AppointmentAt = &ap
-					updatedLead.LabID = currentLabID
-					
-					go s.queueWhatsAppMessage(ctx, &updatedLead, eventType, currentLabID)
+
+				s.queueAppointmentScheduledEmail(ctx, &updatedLead)
+
+				if updatedLead.LabID != nil {
+					eventType := "lab_appointment_confirmation"
+					if l.AppointmentAt != nil {
+						eventType = "appointment_rescheduled"
+					}
+					leadForWA := updatedLead
+					labForWA := updatedLead.LabID
+					go s.queueWhatsAppMessage(ctx, &leadForWA, eventType, labForWA)
 				}
 			}
 		}

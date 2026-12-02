@@ -327,3 +327,76 @@ func TestResolveTemplatePath_MedLyfeForgotPassword(t *testing.T) {
 		t.Errorf("forgot password path got %q", path)
 	}
 }
+
+func TestResolveTemplatePath_MedLyfeDBAlias(t *testing.T) {
+	for _, schema := range []string{"MedLyfe", "MedLyfeDB", "medlyfedb"} {
+		path, err := ResolveTemplatePath(schema, EventAppointmentScheduled)
+		if err != nil {
+			t.Fatalf("ResolveTemplatePath(%q, appointment_scheduled): %v", schema, err)
+		}
+		if path != "templates/MedLyfe/appointment_scheduled.html" {
+			t.Errorf("schema %q path got %q", schema, path)
+		}
+	}
+}
+
+func TestRenderAppointmentScheduled_MedLyfeDB(t *testing.T) {
+	html, err := RenderAppointmentScheduled("MedLyfeDB", AppointmentScheduledData{
+		CandidateName:   "Rahul Sharma",
+		AppointmentDate: "15-12-2026",
+		AppointmentTime: "10:30 AM",
+		PackageName:     "Executive Health Checkup",
+		Tests:           []string{"CBC", "Lipid Profile", "Fasting Blood Sugar"},
+		Year:            2026,
+	})
+	if err != nil {
+		t.Fatalf("RenderAppointmentScheduled MedLyfeDB: %v", err)
+	}
+	for _, want := range []string{
+		"MedLyfe Health",
+		"Dear <strong>Rahul Sharma</strong>",
+		"15-12-2026",
+		"10:30 AM",
+		"Executive Health Checkup",
+		"Test Details:",
+		"CBC",
+		"Lipid Profile",
+		"Fasting Blood Sugar",
+		"Please arrive 10-15 minutes before your scheduled appointment time and carry a valid photo ID proof.",
+		"If fasting is required for any tests included in your package, kindly ensure you follow the necessary instructions before your appointment.",
+		"For any queries or assistance, please feel free to contact us.",
+		"Team MedLyfe Health",
+		"9082040325",
+		"Operation.team@medlyfehealth.com",
+	} {
+		if !strings.Contains(html, want) {
+			t.Errorf("MedLyfeDB appointment HTML missing %q", want)
+		}
+	}
+	if strings.Contains(html, "{{") || strings.Contains(html, "}}") {
+		t.Error("MedLyfeDB appointment HTML still contains unresolved template braces")
+	}
+}
+
+func TestRenderAppointmentScheduled_EscapesHTMLAndHandlesEmptyTests(t *testing.T) {
+	html, err := RenderAppointmentScheduled("MedLyfeDB", AppointmentScheduledData{
+		CandidateName:   `<script>alert("xss")</script>`,
+		AppointmentDate: "15-12-2026",
+		AppointmentTime: "09:00 AM",
+		PackageName:     `Basic & <Check>`,
+		Tests:           nil,
+		Year:            2026,
+	})
+	if err != nil {
+		t.Fatalf("RenderAppointmentScheduled: %v", err)
+	}
+	if strings.Contains(html, "<script>") {
+		t.Error("HTML output must escape untrusted script tags")
+	}
+	if !strings.Contains(html, "&lt;script&gt;") {
+		t.Error("expected escaped candidate name in HTML")
+	}
+	if !strings.Contains(html, "As per selected package.") {
+		t.Error("expected fallback text when tests list is empty")
+	}
+}
