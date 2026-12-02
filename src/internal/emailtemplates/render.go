@@ -21,14 +21,15 @@ import (
 var files embed.FS
 
 const (
-	EventClientCreated        = "client_created"
-	EventLabCreated           = "lab_created"
-	EventEmployeeCreated      = "employee_created"
-	EventStoreCreated         = "store_created"
-	EventForgotPassword       = "forgot_password"
-	EventAppointmentScheduled = "appointment_scheduled"
-	defaultTemplateDir        = "default"
-	templatesRoot             = "templates"
+	EventClientCreated           = "client_created"
+	EventLabCreated              = "lab_created"
+	EventEmployeeCreated         = "employee_created"
+	EventStoreCreated            = "store_created"
+	EventForgotPassword          = "forgot_password"
+	EventAppointmentScheduled    = "appointment_scheduled"
+	EventLabAppointmentScheduled = "lab_appointment_scheduled"
+	defaultTemplateDir           = "default"
+	templatesRoot                = "templates"
 )
 
 // ClientCreatedData is passed to {schema}/client_created.html.
@@ -133,6 +134,25 @@ type AppointmentScheduledData struct {
 // RenderAppointmentScheduled executes the appointment-scheduled template for the given SQL schema (DB_SCHEMA).
 func RenderAppointmentScheduled(schema string, data AppointmentScheduledData) (string, error) {
 	return RenderEvent(schema, EventAppointmentScheduled, data)
+}
+
+// LabAppointmentScheduledData is passed to {schema}/lab_appointment_scheduled.html.
+type LabAppointmentScheduledData struct {
+	CandidateName   string
+	AppointmentDate string
+	AppointmentTime string
+	GoogleLink      string
+	PackageName     string
+	Tests           []string
+	SupportPhone    string
+	SupportEmail    string
+	LogoURL         string
+	Year            int
+}
+
+// RenderLabAppointmentScheduled executes the lab appointment-scheduled template for the given SQL schema (DB_SCHEMA).
+func RenderLabAppointmentScheduled(schema string, data LabAppointmentScheduledData) (string, error) {
+	return RenderEvent(schema, EventLabAppointmentScheduled, data)
 }
 
 // RenderEvent executes templates/{schema}/{event}.html, then templates/default/{event}.html.

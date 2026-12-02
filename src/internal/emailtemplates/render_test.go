@@ -400,3 +400,80 @@ func TestRenderAppointmentScheduled_EscapesHTMLAndHandlesEmptyTests(t *testing.T
 		t.Error("expected fallback text when tests list is empty")
 	}
 }
+
+func TestResolveTemplatePath_MedLyfeDBLabAppointment(t *testing.T) {
+	for _, schema := range []string{"MedLyfe", "MedLyfeDB", "medlyfedb"} {
+		path, err := ResolveTemplatePath(schema, EventLabAppointmentScheduled)
+		if err != nil {
+			t.Fatalf("ResolveTemplatePath(%q, lab_appointment_scheduled): %v", schema, err)
+		}
+		if path != "templates/MedLyfe/lab_appointment_scheduled.html" {
+			t.Errorf("schema %q path got %q", schema, path)
+		}
+	}
+}
+
+func TestRenderLabAppointmentScheduled_MedLyfeDB(t *testing.T) {
+	html, err := RenderLabAppointmentScheduled("MedLyfeDB", LabAppointmentScheduledData{
+		CandidateName:   "Rahul Sharma",
+		AppointmentDate: "03-12-2026",
+		AppointmentTime: "10:30 AM",
+		GoogleLink:      "https://maps.google.com/?q=12.9716,77.5946",
+		PackageName:     "Executive Health Checkup",
+		Tests:           []string{"CBC", "Lipid Profile"},
+		Year:            2026,
+	})
+	if err != nil {
+		t.Fatalf("RenderLabAppointmentScheduled MedLyfeDB: %v", err)
+	}
+	for _, want := range []string{
+		"MedLyfe Health",
+		"Dear <strong>Team</strong>,",
+		"Kindly note the appointment details for the following candidate:",
+		"Rahul Sharma",
+		"03-12-2026",
+		"10:30 AM",
+		"https://maps.google.com/?q=12.9716,77.5946",
+		"Executive Health Checkup",
+		"Test Details:",
+		"CBC",
+		"Lipid Profile",
+		"Kindly arrange the required resources and ensure smooth sample collection as per the scheduled appointment. Share the report on MedLyfe Health portal.",
+		"For any clarification, please contact us.",
+		"Best Regards,",
+		"Team MedLyfe Health",
+		"9082040325",
+		"Operation.team@medlyfehealth.com",
+	} {
+		if !strings.Contains(html, want) {
+			t.Errorf("MedLyfeDB lab appointment HTML missing %q", want)
+		}
+	}
+	if strings.Contains(html, "{{") || strings.Contains(html, "}}") {
+		t.Error("MedLyfeDB lab appointment HTML still contains unresolved template braces")
+	}
+}
+
+func TestRenderLabAppointmentScheduled_EscapesHTMLAndEmptyGoogleLink(t *testing.T) {
+	html, err := RenderLabAppointmentScheduled("MedLyfeDB", LabAppointmentScheduledData{
+		CandidateName:   `<script>alert("xss")</script>`,
+		AppointmentDate: "03-12-2026",
+		AppointmentTime: "11:00 AM",
+		GoogleLink:      "",
+		PackageName:     "Basic",
+		Tests:           nil,
+		Year:            2026,
+	})
+	if err != nil {
+		t.Fatalf("RenderLabAppointmentScheduled: %v", err)
+	}
+	if strings.Contains(html, "<script>") {
+		t.Error("HTML output must escape untrusted script tags")
+	}
+	if !strings.Contains(html, "&lt;script&gt;") {
+		t.Error("expected escaped candidate name in HTML")
+	}
+	if !strings.Contains(html, ">N/A<") {
+		t.Error("expected N/A fallback when GoogleLink is empty")
+	}
+}

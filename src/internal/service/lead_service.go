@@ -58,6 +58,7 @@ type leadService struct {
 	whatsappTemplateRepo *repository.WhatsAppTemplateRepository
 	emails               emailEnqueuer
 	emailCfg             config.OutboundEmailConfig
+	nowFunc              func() time.Time
 }
 
 func NewLeadService(repo repository.LeadRepository, uow repository.LeadUnitOfWork, clientRepo repository.ClientRepository, packageRepo repository.PackageRepository, labRepo repository.LabRepository, storeRepo repository.StoreRepository, blobs BlobService, whatsappRepo *repository.WhatsAppRepository, whatsappTemplateRepo *repository.WhatsAppTemplateRepository, emails *repository.EmailOutboxRepository, emailCfg config.OutboundEmailConfig) LeadService {
@@ -218,7 +219,9 @@ func (s *leadService) CreateLead(l *domain.Lead, createdBy int64) error {
 		return err
 	}
 	if l.AppointmentAt != nil && !l.AppointmentAt.IsZero() {
-		s.queueAppointmentScheduledEmail(context.Background(), l)
+		ctx := context.Background()
+		s.queueAppointmentScheduledEmail(ctx, l)
+		s.queueLabSameDayAppointmentEmail(ctx, l)
 	}
 	return nil
 }
@@ -386,6 +389,7 @@ func (s *leadService) UpdateLead(id int64, update *dto.LeadUpdateRequest, lastUp
 	
 	appointmentChanged := update.AppointmentAt != nil &&
 		(existing.AppointmentAt == nil || existing.AppointmentAt.Unix() != update.AppointmentAt.Unix())
+	labChanged := labIDChanged(existing.LabID, l.LabID)
 
 	if appointmentChanged {
 		ctx := context.Background()
@@ -401,6 +405,9 @@ func (s *leadService) UpdateLead(id int64, update *dto.LeadUpdateRequest, lastUp
 			labCopy := l.LabID
 			go s.queueWhatsAppMessage(ctx, &leadCopy, eventType, labCopy)
 		}
+	}
+	if (appointmentChanged || labChanged) && l.AppointmentAt != nil && l.LabID != nil {
+		s.queueLabSameDayAppointmentEmail(context.Background(), &l)
 	}
 
 	return &l, nil
@@ -466,7 +473,7 @@ func validateLeadAppointmentAt(appt time.Time, collectionType string) error {
 
 func (s *leadService) BulkUpdateLeadStatus(leadIDs []int64, statusID int8, lastUpdatedBy int64, labID *int64, appointmentAt *time.Time) (int64, error) {
 	var existingLeads []domain.Lead
-	if appointmentAt != nil || statusID == domain.LeadStatusIDReportReadyForDownload {
+	if appointmentAt != nil || labID != nil || statusID == domain.LeadStatusIDReportReadyForDownload {
 		for _, id := range leadIDs {
 			if l, err := s.repo.FindByID(id); err == nil && l != nil {
 				existingLeads = append(existingLeads, *l)
@@ -533,31 +540,43 @@ func (s *leadService) BulkUpdateLeadStatus(leadIDs []int64, statusID int8, lastU
 				}
 			}
 		}
-		if appointmentAt != nil && appointmentPersist != nil {
+		if appointmentAt != nil || labID != nil {
 			for _, l := range existingLeads {
-				appointmentChanged := l.AppointmentAt == nil || l.AppointmentAt.Unix() != appointmentPersist.Unix()
-				if !appointmentChanged {
+				appointmentChanged := appointmentPersist != nil &&
+					(l.AppointmentAt == nil || l.AppointmentAt.Unix() != appointmentPersist.Unix())
+				nextLabID := l.LabID
+				if labID != nil {
+					nextLabID = labID
+				}
+				labChanged := labIDChanged(l.LabID, nextLabID)
+				if !appointmentChanged && !labChanged {
 					continue
 				}
 
 				updatedLead := l
-				ap := timeutil.StoredFromTime(*appointmentPersist)
-				updatedLead.AppointmentAt = &ap
 				updatedLead.LastUpdatedBy = lastUpdatedBy
-				if labID != nil {
-					updatedLead.LabID = labID
+				updatedLead.LabID = nextLabID
+				if appointmentPersist != nil {
+					ap := timeutil.StoredFromTime(*appointmentPersist)
+					updatedLead.AppointmentAt = &ap
 				}
 
-				s.queueAppointmentScheduledEmail(ctx, &updatedLead)
+				if appointmentChanged {
+					s.queueAppointmentScheduledEmail(ctx, &updatedLead)
 
-				if updatedLead.LabID != nil {
-					eventType := "lab_appointment_confirmation"
-					if l.AppointmentAt != nil {
-						eventType = "appointment_rescheduled"
+					if updatedLead.LabID != nil {
+						eventType := "lab_appointment_confirmation"
+						if l.AppointmentAt != nil {
+							eventType = "appointment_rescheduled"
+						}
+						leadForWA := updatedLead
+						labForWA := updatedLead.LabID
+						go s.queueWhatsAppMessage(ctx, &leadForWA, eventType, labForWA)
 					}
-					leadForWA := updatedLead
-					labForWA := updatedLead.LabID
-					go s.queueWhatsAppMessage(ctx, &leadForWA, eventType, labForWA)
+				}
+
+				if updatedLead.AppointmentAt != nil && updatedLead.LabID != nil {
+					s.queueLabSameDayAppointmentEmail(ctx, &updatedLead)
 				}
 			}
 		}
