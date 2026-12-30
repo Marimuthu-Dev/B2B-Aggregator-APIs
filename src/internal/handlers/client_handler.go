@@ -1,6 +1,7 @@
 package handlers
 
 import (
+	"errors"
 	"net/http"
 	"strings"
 
@@ -12,6 +13,7 @@ import (
 	"b2b-diagnostic-aggregator/apis/pkg/utils"
 
 	"github.com/gin-gonic/gin"
+	"github.com/go-playground/validator/v10"
 )
 
 type ClientHandler struct {
@@ -136,6 +138,12 @@ func (h *ClientHandler) Create(c *gin.Context) {
 	if isMultipartForm(c) {
 		req, mou, err := dto.ParseClientMultipartCreate(c)
 		if err != nil {
+			var ve validator.ValidationErrors
+			if errors.As(err, &ve) {
+				c.Error(ve).SetType(gin.ErrorTypeBind)
+				c.Abort()
+				return
+			}
 			respondError(c, apperrors.NewBadRequest(err.Error(), err))
 			return
 		}
