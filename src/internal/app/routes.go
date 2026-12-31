@@ -223,6 +223,8 @@ func registerDashboardRoutes(api *gin.RouterGroup, handler *handlers.DashboardHa
 	{
 		dashboard.GET("/lab-tracking", handler.GetLabTracking)
 		dashboard.GET("/lab-tracking/filters", handler.GetLabTrackingFilters)
+		dashboard.GET("/candidate-summary", handler.GetCandidateSummary)
+		dashboard.GET("/candidate-summary/filters", handler.GetCandidateSummaryFilters)
 	}
 }
 

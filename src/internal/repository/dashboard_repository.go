@@ -14,6 +14,9 @@ import (
 type DashboardRepository interface {
 	LabTrackingSummary(filter domain.LabTrackingFilter) (*domain.LabTrackingSummary, error)
 	LabTrackingFilterOptions() (*domain.LabTrackingFilterOptions, error)
+	CandidateGroups(filter LeadListFilter) ([]domain.CandidateGroup, error)
+	CandidatePackageCounts(filter LeadListFilter) ([]domain.CandidatePackageCount, error)
+	CandidateLocations(filter LeadListFilter) ([]domain.CandidateLocation, error)
 }
 
 type dashboardRepository struct {
@@ -188,4 +191,92 @@ func (r *dashboardRepository) LabTrackingFilterOptions() (*domain.LabTrackingFil
 		Labs:    mapDashboardOptions(labs),
 		Clients: mapDashboardOptions(clients),
 	}, nil
+}
+
+// candidateBaseQuery reuses the candidates list query (joins, IsDeleted and every filter),
+// so dashboard counts always match the candidates grid total.
+func (r *dashboardRepository) candidateBaseQuery(filter LeadListFilter) *gorm.DB {
+	return (&leadRepository{db: r.db}).leadListJoinedQuery(filter)
+}
+
+type candidateGroupScan struct {
+	LeadStatusID          int8           `gorm:"column:LeadStatusID"`
+	IsFit                 *int8          `gorm:"column:IsFit"`
+	EmploymentTypeID      *int64         `gorm:"column:EmploymentTypeID"`
+	EmploymentTypeName    sql.NullString `gorm:"column:EmploymentTypeName"`
+	CandidateCount        int64          `gorm:"column:CandidateCount"`
+	CertificatesGenerated int64          `gorm:"column:CertificatesGenerated"`
+}
+
+// CandidateGroups counts candidates per status / fitness / employment type. Paging and sorting in filter are ignored.
+func (r *dashboardRepository) CandidateGroups(filter LeadListFilter) ([]domain.CandidateGroup, error) {
+	groupCols := "l.LeadStatusID, l.IsFit"
+	if persistencemodels.HasLeadEmploymentTypeIDColumn() {
+		groupCols += ", l.EmploymentTypeID, et.EmploymentTypeName"
+	}
+	var rows []candidateGroupScan
+	if err := r.candidateBaseQuery(filter).
+		Select(groupCols + ", COUNT(1) AS CandidateCount, SUM(CASE WHEN l.IsFitCertifiedGenerated = 1 THEN 1 ELSE 0 END) AS CertificatesGenerated").
+		Group(groupCols).
+		Scan(&rows).Error; err != nil {
+		return nil, err
+	}
+	out := make([]domain.CandidateGroup, 0, len(rows))
+	for _, row := range rows {
+		out = append(out, domain.CandidateGroup{
+			LeadStatusID:          row.LeadStatusID,
+			IsFit:                 row.IsFit,
+			EmploymentTypeID:      row.EmploymentTypeID,
+			EmploymentTypeName:    row.EmploymentTypeName.String,
+			Count:                 row.CandidateCount,
+			CertificatesGenerated: row.CertificatesGenerated,
+		})
+	}
+	return out, nil
+}
+
+type candidatePackageScan struct {
+	PackageID      int64          `gorm:"column:PackageID"`
+	PackageName    sql.NullString `gorm:"column:PackageName"`
+	CandidateCount int64          `gorm:"column:CandidateCount"`
+}
+
+// CandidatePackageCounts counts candidates per package, largest first.
+func (r *dashboardRepository) CandidatePackageCounts(filter LeadListFilter) ([]domain.CandidatePackageCount, error) {
+	var rows []candidatePackageScan
+	if err := r.candidateBaseQuery(filter).
+		Select("l.PackageID, pm.PackageName, COUNT(1) AS CandidateCount").
+		Group("l.PackageID, pm.PackageName").
+		Order("CandidateCount DESC, l.PackageID ASC").
+		Scan(&rows).Error; err != nil {
+		return nil, err
+	}
+	out := make([]domain.CandidatePackageCount, 0, len(rows))
+	for _, row := range rows {
+		out = append(out, domain.CandidatePackageCount{PackageID: row.PackageID, PackageName: row.PackageName.String, Count: row.CandidateCount})
+	}
+	return out, nil
+}
+
+// CandidateLocations lists the state/city pairs that have candidates, for the filter dropdowns.
+func (r *dashboardRepository) CandidateLocations(filter LeadListFilter) ([]domain.CandidateLocation, error) {
+	var rows []struct {
+		StateID   int64  `gorm:"column:StateID"`
+		StateName string `gorm:"column:StateName"`
+		CityID    int64  `gorm:"column:CityID"`
+		CityName  string `gorm:"column:CityName"`
+	}
+	if err := r.candidateBaseQuery(filter).
+		Select("l.StateID, stm.StateName, l.CityID, ctm.CityName").
+		Where("stm.StateName IS NOT NULL AND ctm.CityName IS NOT NULL").
+		Group("l.StateID, stm.StateName, l.CityID, ctm.CityName").
+		Order("stm.StateName ASC, ctm.CityName ASC").
+		Scan(&rows).Error; err != nil {
+		return nil, err
+	}
+	out := make([]domain.CandidateLocation, 0, len(rows))
+	for _, row := range rows {
+		out = append(out, domain.CandidateLocation(row))
+	}
+	return out, nil
 }

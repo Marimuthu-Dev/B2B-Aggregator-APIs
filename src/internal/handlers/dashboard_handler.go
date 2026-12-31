@@ -8,7 +8,9 @@ import (
 
 	"b2b-diagnostic-aggregator/apis/internal/apperrors"
 	"b2b-diagnostic-aggregator/apis/internal/domain"
+	"b2b-diagnostic-aggregator/apis/internal/dto"
 	"b2b-diagnostic-aggregator/apis/internal/middleware"
+	"b2b-diagnostic-aggregator/apis/internal/repository"
 	"b2b-diagnostic-aggregator/apis/internal/service"
 	"b2b-diagnostic-aggregator/apis/internal/timeutil"
 	"b2b-diagnostic-aggregator/apis/pkg/utils"
@@ -117,4 +119,63 @@ func optionalPositiveInt64Query(c *gin.Context, key string) (*int64, error) {
 		return nil, apperrors.NewBadRequest("Invalid "+key+": must be a positive integer", err)
 	}
 	return &v, nil
+}
+
+// GetCandidateSummary godoc: GET /api/v1/dashboard/candidate-summary
+// Counts only (no candidate rows) for the Candidates Health Dashboard. Open to every portal user type; scope comes from the JWT.
+// Query (all optional): clientId, labId, storeMasterId, stateId, cityId.
+func (h *DashboardHandler) GetCandidateSummary(c *gin.Context) {
+	filter, ok := candidateSummaryFilter(c)
+	if !ok {
+		return
+	}
+	data, err := h.svc.GetCandidateSummary(filter)
+	if err != nil {
+		respondError(c, err)
+		return
+	}
+	respondData(c, http.StatusOK, data, "Candidate summary fetched successfully", nil)
+}
+
+// GetCandidateSummaryFilters godoc: GET /api/v1/dashboard/candidate-summary/filters
+// State/city options that have candidates. Query (all optional): clientId, labId, storeMasterId.
+func (h *DashboardHandler) GetCandidateSummaryFilters(c *gin.Context) {
+	filter, ok := candidateSummaryFilter(c)
+	if !ok {
+		return
+	}
+	filter.StateID, filter.CityID = nil, nil
+	data, err := h.svc.GetCandidateSummaryFilters(filter)
+	if err != nil {
+		respondError(c, err)
+		return
+	}
+	respondData(c, http.StatusOK, data, "Candidate summary filters fetched successfully", nil)
+}
+
+// candidateSummaryFilter parses filters and applies the same JWT scope as GET /leads, so client, lab and store
+// users only count their own candidates. On failure the error response is already set and ok is false.
+func candidateSummaryFilter(c *gin.Context) (filter repository.LeadListFilter, ok bool) {
+	var query dto.LeadListQuery
+	if !middleware.BindQuery(c, &query) {
+		return filter, false
+	}
+	if err := enrichLeadListQueryFromPascalCaseKeys(c, &query); err != nil {
+		respondError(c, err)
+		return filter, false
+	}
+	applyLeadListScopeFromJWT(c, &query)
+	if err := requireLeadListJWTSatisfied(c, &query); err != nil {
+		respondError(c, err)
+		return filter, false
+	}
+	return repository.LeadListFilter{
+		ClientID:          query.ClientID,
+		LabID:             query.LabID,
+		StoreID:           query.StoreID,
+		StoreMasterID:     query.StoreMasterID,
+		RestrictToStoreID: storeIDFromJWT(c),
+		StateID:           query.StateID,
+		CityID:            query.CityID,
+	}, true
 }

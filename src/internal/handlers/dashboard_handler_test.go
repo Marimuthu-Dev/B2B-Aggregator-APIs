@@ -6,7 +6,10 @@ import (
 	"testing"
 	"time"
 
+	"b2b-diagnostic-aggregator/apis/internal/repository"
 	"b2b-diagnostic-aggregator/apis/internal/timeutil"
+	"b2b-diagnostic-aggregator/apis/pkg/utils"
+
 	"github.com/gin-gonic/gin"
 )
 
@@ -83,6 +86,60 @@ func TestParseLabTrackingFilter_DatesAndFilters(t *testing.T) {
 		_, err := parseLabTrackingFilter(c)
 		if err == nil {
 			t.Fatal("expected error when fromDate > toDate")
+		}
+	})
+}
+
+func TestCandidateSummaryFilter_Scope(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	newCtx := func(query string, userID int64, userType int) *gin.Context {
+		c, _ := gin.CreateTestContext(httptest.NewRecorder())
+		c.Request = httptest.NewRequest(http.MethodGet, "/dashboard/candidate-summary"+query, nil)
+		c.Set("userId", userID)
+		c.Set("userType", userType)
+		return c
+	}
+
+	t.Run("ops user filters are passed through", func(t *testing.T) {
+		f, ok := candidateSummaryFilter(newCtx("?clientId=4&storeMasterId=5&stateId=6&cityId=7", 1, utils.UserTypeEmployee))
+		if !ok || f.ClientID == nil || *f.ClientID != 4 || f.StoreMasterID == nil || *f.StoreMasterID != 5 ||
+			f.StateID == nil || *f.StateID != 6 || f.CityID == nil || *f.CityID != 7 {
+			t.Fatalf("ok=%v filter=%+v", ok, f)
+		}
+	})
+	t.Run("ops user without filters counts everything", func(t *testing.T) {
+		f, ok := candidateSummaryFilter(newCtx("", 1, utils.UserTypeEmployee))
+		if !ok || f != (repository.LeadListFilter{}) {
+			t.Fatalf("ok=%v filter=%+v", ok, f)
+		}
+	})
+	t.Run("client cannot read another client", func(t *testing.T) {
+		f, ok := candidateSummaryFilter(newCtx("?clientId=4", 99, utils.UserTypeClient))
+		if !ok || f.ClientID == nil || *f.ClientID != 99 {
+			t.Fatalf("ok=%v filter=%+v", ok, f)
+		}
+	})
+	t.Run("lab is scoped to itself", func(t *testing.T) {
+		f, ok := candidateSummaryFilter(newCtx("?labId=4", 77, utils.UserTypeLab))
+		if !ok || f.LabID == nil || *f.LabID != 77 {
+			t.Fatalf("ok=%v filter=%+v", ok, f)
+		}
+	})
+	t.Run("store is scoped to itself", func(t *testing.T) {
+		f, ok := candidateSummaryFilter(newCtx("?storeMasterId=4&clientId=4", 55, utils.UserTypeStore))
+		if !ok || f.ClientID != nil || f.StoreMasterID == nil || *f.StoreMasterID != 55 {
+			t.Fatalf("ok=%v filter=%+v", ok, f)
+		}
+	})
+	t.Run("client without a user id is rejected", func(t *testing.T) {
+		if _, ok := candidateSummaryFilter(newCtx("", 0, utils.UserTypeClient)); ok {
+			t.Fatal("expected rejection")
+		}
+	})
+	t.Run("invalid id is rejected", func(t *testing.T) {
+		if _, ok := candidateSummaryFilter(newCtx("?stateId=abc", 1, utils.UserTypeEmployee)); ok {
+			t.Fatal("expected rejection")
 		}
 	})
 }
